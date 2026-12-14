@@ -10,6 +10,7 @@
 
 #include "pico_int.h"
 #include "sound/ym2612.h"
+#include "sound/vgm.h"
 
 struct Pico Pico;
 struct PicoMem PicoMem;
@@ -52,6 +53,8 @@ void PicoExit(void)
   PicoCartUnload();
   if (PicoIn.AHW & PAHW_MCD)
     PicoExitMCD();
+  if (PicoIn.AHW & PAHW_VGM)
+    vgm_finish();
   z80_exit();
   PsndExit();
   PicoCloseTape();
@@ -202,6 +205,8 @@ int PicoReset(void)
   if (PicoIn.opt & POPT_EN_32X)
     PicoReset32x();
 
+  if (PicoIn.AHW & PAHW_VGM)
+    vgm_reset();
   if (PicoIn.AHW & PAHW_MCD) {
     PicoResetMCD();
     return 0;
@@ -249,6 +254,8 @@ void PicoLoopPrepare(void)
     PicoMCDPrepare();
   if (PicoIn.AHW & PAHW_32X)
     Pico32xPrepare();
+  if (PicoIn.AHW & PAHW_SMS)
+    PicoPrepareMS();
 }
 
 #include "pico_cmn.c"
@@ -275,12 +282,27 @@ PICO_INTERNAL void PicoSyncZ80(unsigned int m68k_cycles_done)
   pprof_end(z80);
 }
 
+// not to be called while SH2 CPUs are running to prevent recursion
+void PicoSyncVideo(int to, int off, int on)
+{
+  // in case of 32X, sync that first to catch 32X mid-frame changes
+  // NB that may sync the MD VDP as well, up to the last line
+  if (PicoIn.AHW & PAHW_32X)
+    p32x_sync_sh2s(Pico.t.m68c_frame_start + (int)(488.5*2)*to/2 - 1);
+
+  PicoDrawSync(to, off, on);
+}
 
 void PicoFrame(void)
 {
   pprof_start(frame);
 
   Pico.m.frame_count++;
+
+  if (PicoIn.AHW & PAHW_VGM) {
+    vgm_frame();
+    goto end;
+  }
 
   if (PicoIn.AHW & PAHW_SMS) {
     PicoFrameMS();

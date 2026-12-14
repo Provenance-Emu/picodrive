@@ -10,12 +10,6 @@
 #define CYCLES_M68K_LINE     488 // suitable for both PAL/NTSC
 #define CYCLES_M68K_VINT_LAG 112
 
-// pad delay (for 6 button pads)
-#define PAD_DELAY() { \
-  if(Pico.m.padDelay[0]++ > 25) Pico.m.padTHPhase[0]=0; \
-  if(Pico.m.padDelay[1]++ > 25) Pico.m.padTHPhase[1]=0; \
-}
-
 // CPUS_RUN
 #ifndef CPUS_RUN
 #define CPUS_RUN(m68k_cycles) \
@@ -146,6 +140,7 @@ static int PicoFrameHints(void)
 
   Pico.t.m68c_frame_start = Pico.t.m68c_aim;
   PsndStartFrame();
+  PicoPortUpdate();
 
   hint = pv->hint_cnt;
 
@@ -160,7 +155,7 @@ static int PicoFrameHints(void)
     Pico.m.scanline = y;
     pv->v_counter = PicoVideoGetV(y, 0);
 
-    PAD_DELAY();
+    PicoPortTick();
 
     // H-Interrupts:
     if (--hint < 0)
@@ -217,7 +212,7 @@ static int PicoFrameHints(void)
   pv->v_counter = PicoVideoGetV(y, 0);
 
   memcpy(PicoIn.padInt, PicoIn.pad, sizeof(PicoIn.padInt));
-  PAD_DELAY();
+  PicoPortTick();
 
   // Last H-Int (normally):
   if (--hint < 0)
@@ -288,7 +283,7 @@ static int PicoFrameHints(void)
     Pico.m.scanline = y;
     pv->v_counter = PicoVideoGetV(y, 1);
 
-    PAD_DELAY();
+    PicoPortTick();
 
     if (unlikely(pv->status & PVS_ACTIVE) && --hint < 0)
     {
@@ -316,15 +311,20 @@ static int PicoFrameHints(void)
     }
   }
 
+  SyncCPUs(Pico.t.m68c_aim);
+
   // === VBLANK last line ===
   pv->status &= ~(SR_VB | PVS_VB2);
   pv->status |= ((pv->reg[1] >> 3) ^ SR_VB) & SR_VB; // forced blanking
+#ifdef PICO_32X
+  p32x_end_blank();
+#endif
 
   // last scanline
   Pico.m.scanline = y++;
   pv->v_counter = 0xff;
 
-  PAD_DELAY();
+  PicoPortTick();
 
   if (unlikely(pv->status & PVS_ACTIVE)) {
     if (--hint < 0) {
@@ -346,9 +346,6 @@ static int PicoFrameHints(void)
   pevt_log_m68k_o(EVT_NEXT_LINE);
 
   SyncCPUs(Pico.t.m68c_aim);
-#ifdef PICO_32X
-  p32x_end_blank();
-#endif
 
   // get samples from sound chips
   PsndGetSamples(y);
@@ -361,7 +358,6 @@ static int PicoFrameHints(void)
   return 0;
 }
 
-#undef PAD_DELAY
 #undef CPUS_RUN
 
 // vim:shiftwidth=2:ts=2:expandtab

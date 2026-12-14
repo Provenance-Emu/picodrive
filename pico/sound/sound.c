@@ -29,7 +29,9 @@ static s32 PsndBuffer[2*(54000+100)/50+2];
 s16 cdda_out_buffer[2*1152];
 
 // FM resampling polyphase FIR
-static resampler_t *fmresampler;
+static resampler_t *ym2612_resampler;
+static resampler_t *ym2413_resampler;
+static int ym2413_out_rate;
 static int (*PsndFMUpdate)(s32 *buffer, int length, int stereo, int is_buf_empty);
 
 PICO_INTERNAL void PsndInit(void)
@@ -41,10 +43,12 @@ PICO_INTERNAL void PsndInit(void)
 
 PICO_INTERNAL void PsndExit(void)
 {
-  OPLL_delete(opll);
+  if (opll)
+    OPLL_delete(opll);
   opll = NULL;
 
-  resampler_free(fmresampler); fmresampler = NULL;
+  resampler_free(ym2612_resampler); ym2612_resampler = NULL;
+  resampler_free(ym2413_resampler); ym2413_resampler = NULL;
 }
 
 PICO_INTERNAL void PsndReset(void)
@@ -66,7 +70,7 @@ static void YM2612Update(s32 *buffer, int length, int stereo)
 
 static int YM2612UpdateFIR(s32 *buffer, int length, int stereo, int is_buf_empty)
 {
-  resampler_update(fmresampler, buffer, length, YM2612Update);
+  resampler_update(ym2612_resampler, buffer, length, YM2612Update);
   return ymchans;
 }
 
@@ -83,12 +87,28 @@ static void YM2413Update(s32 *buffer, int length, int stereo)
 static int YM2413UpdateFIR(s32 *buffer, int length, int stereo, int is_buf_empty)
 {
   if (!is_buf_empty) memset(buffer, 0, (length << stereo) * sizeof(*buffer));
-  resampler_update(fmresampler, buffer, length, YM2413Update);
+  resampler_update(ym2413_resampler, buffer, length, YM2413Update);
   return 0;
 }
 
+#ifdef __GP2X__
+/* 940-backed YM2413 render */
+static void YM2413Update_940(s32 *buffer, int length, int stereo)
+{
+  (void)stereo; /* resampler asks for mono */
+  YM2413Render_940(buffer, length);
+}
+
+static int YM2413UpdateFIR_940(s32 *buffer, int length, int stereo, int is_buf_empty)
+{
+  if (!is_buf_empty) memset(buffer, 0, (length << stereo) * sizeof(*buffer));
+  resampler_update(ym2413_resampler, buffer, length, YM2413Update_940);
+  return 0;
+}
+#endif
+
 // FIR setup, looks for a close enough rational number matching the ratio
-static void YMFM_setup_FIR(int inrate, int outrate, int stereo)
+static resampler_t *YMFM_setup_FIR(int inrate, int outrate, int stereo)
 {
   int mindiff = 999;
   int diff, mul, div;
@@ -96,20 +116,19 @@ static void YMFM_setup_FIR(int inrate, int outrate, int stereo)
 
   // compute filter ratio with largest multiplier for smallest error
   for (mul = minmult; mul <= maxmult; mul++) {
-    div = (inrate*mul + outrate/2) / outrate;
+    div = DIV_ROUND(inrate*mul, outrate);
     diff = outrate*div/mul - inrate;
     if (abs(diff) < abs(mindiff)) {
       mindiff = diff;
       Pico.snd.fm_fir_mul = mul;
       Pico.snd.fm_fir_div = div;
-      if (abs(mindiff)*1000 <= inrate) break; // below error limit
+      if (abs(mindiff)*2500 <= inrate) break; // below 0.04% error limit
     }
   }
   printf("FM polyphase FIR ratio=%d/%d error=%.3f%%\n",
         Pico.snd.fm_fir_mul, Pico.snd.fm_fir_div, 100.0*mindiff/inrate);
 
-  resampler_free(fmresampler);
-  fmresampler = resampler_new(FMFIR_TAPS, Pico.snd.fm_fir_mul, Pico.snd.fm_fir_div,
+  return resampler_new(FMFIR_TAPS, Pico.snd.fm_fir_mul, Pico.snd.fm_fir_div,
         0.85, 2, 2*inrate/50, stereo);
 }
 
@@ -135,40 +154,78 @@ void PsndRerate(int preserve_state)
   int ym2612_rate = YM2612_NATIVE_RATE();
   int ym2612_init = !preserve_state;
   int state_size = 4096;
+  int ym2612_on_940 = 0;
+
+#ifdef __GP2X__
+  /* if the option was turned off, take the chip back before reinit */
+  if (!(PicoIn.opt & POPT_EXT_FM))
+    ExtFmRelease_940();
+  ym2612_on_940 = (PicoIn.opt & POPT_EXT_FM) && !(PicoIn.AHW & PAHW_SMS);
+#endif
 
   // don't init YM2612 if preserve_state and no parameter changes
-  ym2612_init |= ymclock != ym2612_clock || ymopts != (PicoIn.opt & (POPT_DIS_FM_SSGEG|POPT_EN_FM_DAC));
+  ym2612_init |= ymclock != ym2612_clock || ymopts != (PicoIn.opt & (POPT_DIS_FM_SSGEG|POPT_FM_YM2612));
   ym2612_init |= ymrate != (PicoIn.opt & POPT_EN_FM_FILTER ? ym2612_rate : PicoIn.sndRate);
   ymclock = ym2612_clock;
   ymrate = (PicoIn.opt & POPT_EN_FM_FILTER ? ym2612_rate : PicoIn.sndRate);
-  ymopts = PicoIn.opt & (POPT_DIS_FM_SSGEG|POPT_EN_FM_DAC);
+  ymopts = PicoIn.opt & (POPT_DIS_FM_SSGEG|POPT_FM_YM2612);
 
-  if (preserve_state && ym2612_init) {
+  if (preserve_state && ym2612_init && !ym2612_on_940) {
     state = malloc(state_size);
     if (state)
       state_size = YM2612PicoStateSave3(state, state_size);
   }
 
-  if (PicoIn.AHW & PAHW_SMS) {
+  if (opll && opll->rate != ym2413_rate) {
     OPLL_setRate(opll, ym2413_rate);
     if (!preserve_state)
       OPLL_reset(opll);
-    YMFM_setup_FIR(ym2413_rate, PicoIn.sndRate, 0);
+    resampler_free(ym2413_resampler);
+    ym2413_resampler = YMFM_setup_FIR(ym2413_rate, PicoIn.sndRate, 0);
+    ym2413_out_rate = PicoIn.sndRate;
+  }
+  if (PicoIn.AHW & PAHW_SMS) {
+#ifdef __GP2X__
+    if ((PicoIn.opt & POPT_EXT_FM)) {
+      /* failed init stays silent until restart or option-off */
+      YM2413Init_940(sms_clock, ym2413_rate, preserve_state);
+    }
+#endif
+    /* both cores render at the chip's native rate and are resampled here */
+    if (!ym2413_resampler || ym2413_out_rate != PicoIn.sndRate) {
+      resampler_free(ym2413_resampler);
+      ym2413_resampler = YMFM_setup_FIR(ym2413_rate, PicoIn.sndRate, 0);
+      ym2413_out_rate = PicoIn.sndRate;
+    }
+#ifdef __GP2X__
+    PsndFMUpdate = (PicoIn.opt & POPT_EXT_FM) ? YM2413UpdateFIR_940 : YM2413UpdateFIR;
+#else
     PsndFMUpdate = YM2413UpdateFIR;
-  } else if ((PicoIn.opt & POPT_EN_FM_FILTER) && ym2612_rate != PicoIn.sndRate) {
-    // polyphase FIR resampler, resampling directly from native to output rate
-    if (ym2612_init)
-      YM2612Init(ym2612_clock, ym2612_rate,
-        ((PicoIn.opt&POPT_DIS_FM_SSGEG) ? 0 : ST_SSG) |
-        ((PicoIn.opt&POPT_EN_FM_DAC)    ? ST_DAC : 0));
-    YMFM_setup_FIR(ym2612_rate, PicoIn.sndRate, PicoIn.opt & POPT_EN_STEREO);
-    PsndFMUpdate = YM2612UpdateFIR;
+#endif
   } else {
+    int use_fir = (PicoIn.opt & POPT_EN_FM_FILTER) && ym2612_rate != PicoIn.sndRate;
+    int fm_rate = use_fir ? ym2612_rate : PicoIn.sndRate;
+    int fm_flags = ((PicoIn.opt&POPT_DIS_FM_SSGEG) ? 0 : ST_SSG) |
+                   ((PicoIn.opt&POPT_FM_YM2612)    ? ST_DAC : 0);
+
+#ifdef __GP2X__
+    /* cache unchanged setup, reload after a crash, take over local state */
+    if ((PicoIn.opt & POPT_EXT_FM))
+      YM2612Init_940(ym2612_clock, fm_rate, fm_flags);
+    else
+#endif
     if (ym2612_init)
-      YM2612Init(ym2612_clock, PicoIn.sndRate,
-        ((PicoIn.opt&POPT_DIS_FM_SSGEG) ? 0 : ST_SSG) |
-        ((PicoIn.opt&POPT_EN_FM_DAC)    ? ST_DAC : 0));
-    PsndFMUpdate = YM2612UpdateONE;
+      YM2612Init_(ym2612_clock, fm_rate, fm_flags);
+
+    if (use_fir) {
+      // polyphase FIR resampler, resampling directly from native to output rate
+      resampler_free(ym2612_resampler);
+      ym2612_resampler = YMFM_setup_FIR(ym2612_rate, PicoIn.sndRate,
+          PicoIn.opt & POPT_EN_STEREO);
+      PsndFMUpdate = YM2612UpdateFIR;
+    } else {
+      PsndFMUpdate = YM2612UpdateONE;
+    }
   }
 
   if (state) {
@@ -320,7 +377,8 @@ PICO_INTERNAL void PsndDoSMSFM(int cyc_to)
 
   if (Pico.m.hardware & PMS_HW_FMUSED) {
     buf += pos;
-    PsndFMUpdate(buf32, len, 0, 0);
+    /* VGM uses the local YM2413 even when the 940 wrapper is selected */
+    YM2413UpdateFIR(buf32, len, 0, 0);
     if (stereo) 
       while (len--) {
         *buf++ += *buf32;
@@ -431,6 +489,10 @@ void cdda_start_play(int lba_base, int lba_offset, int lb_len)
 
     mp3_start_play(Pico_mcd->cdda_stream, pos1024);
     return;
+  } else if (Pico_mcd->cdda_type == CT_OGG) {
+    ogg_start_play(Pico_mcd->cdda_stream,
+                  lba_offset * 588 + Pico_mcd->m.cdda_lba_offset);
+    return;
   }
 
   // on restart after loading, consider offset of last played sample
@@ -441,6 +503,13 @@ void cdda_start_play(int lba_base, int lba_offset, int lb_len)
     // skip headers, assume it's 44kHz stereo uncompressed
     pm_seek(Pico_mcd->cdda_stream, 44, SEEK_CUR);
   }
+}
+
+void cdda_stop_play(void)
+{
+  if (Pico_mcd->cdda_type == CT_OGG)
+    ogg_stop_play();
+  Pico_mcd->cdda_stream = NULL;
 }
 
 
@@ -536,6 +605,8 @@ static int PsndRender(int offset, int length)
   {
     if (Pico_mcd->cdda_type == CT_MP3)
       mp3_update(buf32, length-offset, stereo);
+    else if (Pico_mcd->cdda_type == CT_OGG)
+      ogg_update(buf32, length-offset, stereo);
     else
       cdda_raw_update(buf32, length-offset, stereo);
   }

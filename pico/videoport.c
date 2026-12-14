@@ -405,7 +405,7 @@ int PicoVideoFIFOHint(void)
   // only need to refresh sprite position if we are synced
   if (Pico.est.DrawScanline == Pico.m.scanline && !(pv->status & SR_VB))
     PicoDrawRefreshSprites();
- 
+
   // if CPU is waiting for the bus, advance CPU and FIFO until bus is free
   if (pv->status & PVS_CPUWR)
     burn = PicoVideoFIFODrain(4, lc, 0);
@@ -863,19 +863,19 @@ void PicoVideoSync(int skip)
     if (unlikely(linedisabled >= 0 && linedisabled <= last)) {
       if (Pico.est.DrawScanline <= linedisabled) {
         int sl = vf->fifo_hcounts[lineoffset/clkdiv];
-        PicoDrawSync(linedisabled, sl ? sl : 1, 0);
+        PicoSyncVideo(linedisabled, sl ? sl : 1, 0);
       }
       linedisabled = -1;
     }
     if (unlikely(lineenabled >= 0 && lineenabled <= last)) {
       if (Pico.est.DrawScanline <= lineenabled) {
         int sl = vf->fifo_hcounts[lineoffset/clkdiv];
-        PicoDrawSync(lineenabled, 0, sl ? sl : 1);
+        PicoSyncVideo(lineenabled, 0, sl ? sl : 1);
       }
       lineenabled = -1;
     }
     if (Pico.est.DrawScanline <= last)
-      PicoDrawSync(last, 0, 0);
+      PicoSyncVideo(last, 0, 0);
   }
   if (skip >= 0)
     Pico.est.rendstatus |= PDRAW_SYNC_NEEDED;
@@ -902,12 +902,14 @@ PICO_INTERNAL_ASM void PicoVideoWrite(u32 a,unsigned short d)
     if ((pvid->reg[1]&0x40) &&
         !(pvid->type == 1 && !(pvid->addr&1) && ((pvid->addr^SATaddr)&SATmask) && PicoMem.vram[pvid->addr>>1] == d) &&
         !(pvid->type == 3 && PicoMem.cram[(pvid->addr>>1) & 0x3f] == (d & 0xeee)) &&
-        !(pvid->type == 5 && PicoMem.vsram[(pvid->addr>>1) & 0x3f] == (d & 0x7ff)))
+        !(pvid->type == 5 && PicoMem.vsram[(pvid->addr>>1) & 0x3f] == (d & 0x7ff))) {
       // the vertical scroll value for this line must be read from VSRAM early,
       // since the A/B tile row to be read depends on it. E.g. Skitchin, OD2
       // in contrast, CRAM writes would have an immediate effect on the current
       // pixel, so sync can be closer to start of actual image data
-      PicoVideoSync(InHblank(pvid->type == 3 ? 103 : 30)); // cram in Toy Story
+      static int skip_offs[] = { 30, 103, 13 }; // vram, cram (toy story), vsram (chaekopan)
+      PicoVideoSync(InHblank(skip_offs[pvid->type>>1]));
+    }
 
     if (!(PicoIn.opt&POPT_DIS_VDP_FIFO))
     {
@@ -967,6 +969,8 @@ PICO_INTERNAL_ASM void PicoVideoWrite(u32 a,unsigned short d)
           lineenabled = (d&0x40) ? Pico.m.scanline + !skip: -1;
           linedisabled = (d&0x40) ? -1 : Pico.m.scanline + !skip;
           lineoffset = (skip ? SekCyclesDone() - Pico.t.m68c_line_start : 0);
+        } else if (num == 5 && pvid->reg[num] != d) {
+          PicoVideoSync(InHblank(105)); // chaekopan
         } else if (((1<<num) & 0x738ff) && pvid->reg[num] != d)
           // VDP regs 0-7,11-13,16-18 influence rendering, ignore all others
           PicoVideoSync(InHblank(93)); // Toy Story
@@ -1120,10 +1124,28 @@ PICO_INTERNAL_ASM u32 PicoVideoRead(u32 a)
     unsigned int c;
     u32 d;
 
+    // invalidate cached value if on a new scanline
+    if ((pv->status & PVS_HVLATCH) && pv->hv_latch >> 8 != Pico.m.scanline)
+      pv->status &= ~PVS_HVLATCH;
+
     c = SekCyclesDone() - Pico.t.m68c_line_start;
-    if (pv->reg[0]&2)
-         d = pv->hv_latch;
-    else d = VdpFIFO.fifo_hcounts[c/clkdiv] | (pv->v_counter << 8);
+    if (pv->reg[0]&2) // latched value from TH transition
+      d = pv->hv_latch;
+    else if (pv->status & PVS_HVLATCH) { // cached value from light gun
+      c += 28; // estimate for 68k insn time
+      // return cached value, but add in irq latency; since the irq was fired
+      // at the start of the line, the latency in cycles already is in c.
+      d = pv->hv_latch & 0xff;
+      if (pv->reg[12]&1) { // H40/H32?
+        c = DIVQ32(c * slots40, slcpu); // slots since line start
+        if (d < gapstart40 && d+c >= gapstart40) d += gapend40-gapstart40;
+      } else {
+        c = DIVQ32(c * slots32, slcpu);
+        if (d < gapstart32 && d+c >= gapstart32) d += gapend32-gapstart32;
+      }
+      d = (pv->hv_latch & 0xff00) | ((d+c) & 0x00ff);
+    } else // freerunning
+      d = VdpFIFO.fifo_hcounts[c/clkdiv] | (pv->v_counter << 8);
 
     elprintf(EL_HVCNT, "hv: %02x %02x [%u] @ %06x", d, pv->v_counter, SekCyclesDone(), SekPc);
     return d;
@@ -1193,16 +1215,45 @@ unsigned char PicoVideoRead8HV_L(int is_from_z80)
 
 void PicoVideoReset(void)
 {
-  Pico.video.pending_ints=0;
-  Pico.video.reg[1] &= ~0x40; // TODO verify display disabled after reset
-  Pico.video.reg[10] = 0xff; // HINT is turned off after reset
-  Pico.video.status = 0x3428 | Pico.m.pal; // 'always set' bits | vblank | collision | pal
+  struct PicoVideo *pv = &Pico.video;
+
+  pv->pending_ints=0;
+  pv->reg[1] &= ~0x40; // TODO verify display disabled after reset
+  pv->reg[10] = 0xff; // HINT is turned off after reset
+  pv->status = 0x3428 | Pico.m.pal; // 'always set' bits | vblank | collision | pal
 
   memset(&VdpFIFO, 0, sizeof(VdpFIFO));
   Pico.m.dirtyPal = 1;
 
   PicoDrawBgcDMA(NULL, 0, 0, 0, 0);
-  PicoVideoFIFOMode(Pico.video.reg[1]&0x40, Pico.video.reg[12]&1);
+  PicoVideoFIFOMode(pv->reg[1]&0x40, pv->reg[12]&1);
+}
+
+// Process triggering of the !HL pin at pixel x,y of screen
+void PicoVideoTriggerTH(int x, int y)
+{
+  struct PicoVideo *pv = &Pico.video;
+  int slot;
+
+  // TODO x/y scaling for V28/V30, H32/H40, soft/hardscaling?
+  if (!(pv->reg[12]&1)) { // H32, convert from 320 to 256 px per line
+    slot = DIVQ32(x * 256, 320) / 2;
+    if (slot >= gapstart32) slot += gapend32-gapstart32;
+  } else {
+    slot = x / 2;
+    if (slot >= gapstart40) slot += gapend40-gapstart40;
+  }
+
+  // This is only called at the start of a scanline, hence the irq isn't
+  // cycle correct. There are games reading hv unlatched in the irq handler,
+  // so latch mouse here, and fix the value up when the irq handler reads it.
+  pv->hv_latch = (slot & 0xff) | (y << 8);
+  pv->status |= PVS_HVLATCH;
+
+  // irq here for speed reasons. It's early, but that shouldn't matter much.
+  // TODO is irq really lost if another irq is already pending?
+  if ((Pico.video.reg[11]&8) && SekIrqLevel < 2)
+    SekInterrupt(2);
 }
 
 void PicoVideoCacheSAT(int load)
@@ -1233,8 +1284,8 @@ int PicoVideoSave(void *buf)
   int i;
 
   // FIFO stuff
-  memcpy(bp, &VdpFIFO, offsetof(struct VdpFIFO, fifo_slot));
-  bp += offsetof(struct VdpFIFO, fifo_slot);
+  memcpy(bp, &VdpFIFO, offsetof(struct VdpFIFO, fifo_maxslot));
+  bp += offsetof(struct VdpFIFO, fifo_maxslot);
 
   // SAT Cache
   for (i = 0; i < 80; i++, bp += sizeof(u32))
@@ -1254,12 +1305,21 @@ void PicoVideoLoad(void *buf, int len)
   if (pv->reg[12]&1)
     SATaddr &= ~0x200, SATmask &= ~0x200; // H40, zero lowest SAT bit
 
+  vf->fifo_maxslot = 0;
+  PicoVideoFIFOMode(pv->reg[1]&0x40, pv->reg[12]&1);
+
   if (len) {
     int i;
-    if (len >= offsetof(struct VdpFIFO, fifo_slot))
-      memcpy(&VdpFIFO, buf, offsetof(struct VdpFIFO, fifo_slot));
-    for (i = 0; i < 80; i++)
-      memcpy(VdpSATCache+2*i, buf + offsetof(struct VdpFIFO, fifo_slot) + 4*i, sizeof(u32));
+    int base = offsetof(struct VdpFIFO, fifo_slot);
+    if (len >= offsetof(struct VdpFIFO, fifo_maxslot) + 80*sizeof(u32)) {
+      // new: scanline FIFO position is part of the state too
+      base = offsetof(struct VdpFIFO, fifo_maxslot);
+    }
+    if (len >= base)
+      memcpy(&VdpFIFO, buf, base);
+    for (i = 0; i < 80 && len > base; i++, base += sizeof(u32))
+      memcpy(VdpSATCache+2*i, buf + base, sizeof(u32));
+    Pico.est.rendstatus |= PDRAW_DIRTY_SPRITES;
     return;
   }
 
@@ -1287,6 +1347,5 @@ void PicoVideoLoad(void *buf, int len)
     vf->fifo_ql ++;
   }
   PicoVideoCacheSAT(1);
-  vf->fifo_maxslot = 0;
 }
 // vim:shiftwidth=2:ts=2:expandtab

@@ -37,10 +37,8 @@
 
 #ifndef _WIN32
 #define PATH_SEP      "/"
-#define PATH_SEP_C    '/'
 #else
 #define PATH_SEP      "\\"
-#define PATH_SEP_C    '\\'
 #endif
 
 #define STATUS_MSG_TIMEOUT 2000
@@ -134,7 +132,7 @@ static void fname_ext(char *dst, int dstlen, const char *prefix, const char *ext
 	}
 
 	p = fname + strlen(fname) - 1;
-	for (; p >= fname && *p != PATH_SEP_C; p--)
+	for (; p >= fname && *p != *PATH_SEP; p--)
 		;
 	p++;
 	strncpy(dst + prefix_len, p, dstlen - prefix_len - 1);
@@ -509,7 +507,7 @@ int emu_reload_rom(const char *rom_fname_in)
 
 	// make quirks visible in UI
 	if (PicoIn.quirks & PQUIRK_FORCE_6BTN)
-		currentConfig.input_dev0 = PICO_INPUT_PAD_6BTN;
+		currentConfig.input_dev[0] = PICO_INPUT_PAD_6BTN;
 
 	menu_romload_end();
 	menu_romload_started = 0;
@@ -542,8 +540,8 @@ int emu_reload_rom(const char *rom_fname_in)
 	}
 	else
 	{
-		PicoSetInputDevice(0, currentConfig.input_dev0);
-		PicoSetInputDevice(1, currentConfig.input_dev1);
+		PicoSetInputDevice(0, currentConfig.input_dev[0]);
+		PicoSetInputDevice(1, currentConfig.input_dev[1]);
 
 		system_announce();
 		PicoIn.opt &= ~POPT_DIS_VDP_FIFO;
@@ -666,7 +664,7 @@ void emu_prep_defconfig(void)
 	defaultConfig.s_PicoOpt = POPT_EN_SNDFILTER|POPT_EN_GG_LCD|POPT_EN_YM2413 |
 				  POPT_EN_STEREO|POPT_EN_FM|POPT_EN_PSG|POPT_EN_Z80 |
 				  POPT_EN_MCD_PCM|POPT_EN_MCD_CDDA|POPT_EN_MCD_GFX |
-				  POPT_EN_DRC|POPT_ACC_SPRITES |
+				  POPT_EN_DRC|POPT_ACC_SPRITES|POPT_FM_YM2612 |
 				  POPT_EN_32X|POPT_EN_PWM;
 	defaultConfig.s_PsndRate = 44100;
 	defaultConfig.s_PicoRegion = 0; // auto
@@ -676,15 +674,20 @@ void emu_prep_defconfig(void)
 	defaultConfig.s_PicoSndFilterAlpha = 0x10000 * 60 / 100;
 	defaultConfig.confirm_save = EOPT_CONFIRM_SAVE;
 	defaultConfig.Frameskip = -1; // auto
-	defaultConfig.input_dev0 = PICO_INPUT_PAD_3BTN;
-	defaultConfig.input_dev1 = PICO_INPUT_PAD_3BTN;
+	defaultConfig.input_dev[0] = PICO_INPUT_PAD_3BTN;
+	defaultConfig.input_dev[1] = PICO_INPUT_PAD_3BTN;
 	defaultConfig.volume = 50;
 	defaultConfig.gamma = 100;
 	defaultConfig.scaling = 0;
 	defaultConfig.turbo_rate = 15;
+	defaultConfig.mouse_speed = 4;
+	defaultConfig.mouse_wheel = 2;
+	defaultConfig.stick_timeout = 3;
+	defaultConfig.stick_rate = 3;
 	defaultConfig.msh2_khz = PICO_MSH2_HZ / 1000;
 	defaultConfig.ssh2_khz = PICO_SSH2_HZ / 1000;
 	defaultConfig.max_skip = 4;
+	defaultConfig.h32_layer = 0;
 
 	// platform specific overrides
 	pemu_prep_defconfig();
@@ -745,6 +748,11 @@ int emu_read_config(const char *rom_fname, int no_defaults)
 
 	pemu_validate_config();
 	PicoIn.overclockM68k = currentConfig.overclock_68k;
+	PicoIn.gunx = currentConfig.gunx;
+	PicoIn.guny = currentConfig.guny;
+	PicoIn.stkTime = currentConfig.stick_timeout;
+	PicoIn.stkRate = currentConfig.stick_rate;
+	PicoIn.stkCenter = currentConfig.stick_centering;
 
 	// some sanity checks
 	if (currentConfig.volume < 0 || currentConfig.volume > 99)
@@ -1023,6 +1031,10 @@ int emu_save_load_game(int load, int sram)
 	}
 	else
 	{
+#ifdef __GP2X__
+		if (PicoGameLoaded)
+			PsndRerate(1);
+#endif
 		ret = PicoState(saveFname, !load);
 		if (!ret) {
 #ifdef __GP2X__
@@ -1202,7 +1214,7 @@ void run_events_pico(unsigned int events)
 		return;
 
 	/* handle other input modes using the pen */
-	if (PicoIn.opt & POPT_EN_MOUSE) {
+	if (currentConfig.EmuOpt & EOPT_MOUSE) {
 		pico_pen_x = PicoIn.mouse[0];
 		pico_pen_y = PicoIn.mouse[1];
 	} else {
@@ -1242,17 +1254,17 @@ static void do_turbo(unsigned short *pad, int acts)
 	static unsigned char turbo_cnt[3] = { 0, 0, 0 };
 	int inc = currentConfig.turbo_rate * 2;
 
-	if (acts & 0x1000) {
+	if (acts & 0x10000) {
 		turbo_cnt[0] += inc;
 		if (turbo_cnt[0] >= 60)
 			turbo_pad ^= 0x10, turbo_cnt[0] = 0;
 	}
-	if (acts & 0x2000) {
+	if (acts & 0x20000) {
 		turbo_cnt[1] += inc;
 		if (turbo_cnt[1] >= 60)
 			turbo_pad ^= 0x20, turbo_cnt[1] = 0;
 	}
-	if (acts & 0x4000) {
+	if (acts & 0x40000) {
 		turbo_cnt[2] += inc;
 		if (turbo_cnt[2] >= 60)
 			turbo_pad ^= 0x40, turbo_cnt[2] = 0;
@@ -1324,12 +1336,12 @@ static void run_events_ui(unsigned int which)
 	}
 	if (which & PEV_GRAB_INPUT)
 	{
-		if (PicoIn.opt & POPT_EN_MOUSE) {
+		if (currentConfig.EmuOpt & EOPT_MOUSE) {
 			grab_mode = !grab_mode;
-			in_update_analog(0, 2, &mouse_x);
-			in_update_analog(0, 3, &mouse_y);
-			in_update_analog(0, 0, &mouse_x);
-			in_update_analog(0, 1, &mouse_y);
+			in_update_pointer(0, 2, &mouse_x);
+			in_update_pointer(0, 3, &mouse_y);
+			in_update_pointer(0, 0, &mouse_x);
+			in_update_pointer(0, 1, &mouse_y);
 			emu_status_msg("Mouse capture %s", grab_mode ? "on" : "off");
 		} else {
 			grab_mode = 0;
@@ -1362,7 +1374,7 @@ void emu_update_input(void)
 	int actions[IN_BINDTYPE_COUNT] = { 0, };
 	int actions_kbd[IN_BIND_LAST] = { 0, };
 	int pl_actions[4];
-	int count_kbd = 0, buttons = 0;
+	int count_kbd = 0;
 	int events, i = 0;
 
 	in_update(actions);
@@ -1375,39 +1387,28 @@ void emu_update_input(void)
 	events = actions[IN_BINDTYPE_EMU] & PEV_MASK;
 
 	// update mouse coordinates if there is an emulated mouse
-	if (PicoIn.opt & POPT_EN_MOUSE) {
+	if (currentConfig.EmuOpt & EOPT_MOUSE) {
 		if (!grab_mode) {
-			in_update_analog(0, 0, &PicoIn.mouse[0]);
-			in_update_analog(0, 1, &PicoIn.mouse[1]);
-			// scale mouse coordinates from -1024..1024 to 0..screen_w/h
-			PicoIn.mouse[0] = (PicoIn.mouse[0]+1024) * g_screen_width /2048;
-			PicoIn.mouse[1] = (PicoIn.mouse[1]+1024) * g_screen_height/2048;
+			in_update_pointer(0, 0, &mouse_x);
+			in_update_pointer(0, 1, &mouse_y);
 		} else {
 			int xrel, yrel;
-			in_update_analog(0, 2, &xrel);
-			in_update_analog(0, 3, &yrel);
-			mouse_x += xrel, mouse_y += yrel;
-			// scale mouse coordinates from -1024..1024 to 0..screen_w/h
-			PicoIn.mouse[0] = (mouse_x+1024) * g_screen_width /2048;
-			PicoIn.mouse[1] = (mouse_y+1024) * g_screen_height/2048;
+			in_update_pointer(0, 2, &xrel);
+			in_update_pointer(0, 3, &yrel);
+			mouse_x += xrel;
+			mouse_y += yrel;
 		}
+		// scale mouse coordinates from -1024..1024 to 0..screen_w/h
+		PicoIn.mouse[0] = (mouse_x+1024) * 320/2048 * currentConfig.mouse_speed / 4;
+		PicoIn.mouse[1] = (mouse_y+1024) * 240/2048 * currentConfig.mouse_speed / 4;
 
-		in_update_analog(0, -1, &i); // get mouse buttons, bit 2-0 = RML
-		if (PicoIn.AHW & PAHW_PICO) {
-			// TODO is maintaining 2 different mappings necessary?
-			if (i & 1) buttons |= 1<<GBTN_C;        // pen button
-			if (i & 2) buttons |= 1<<GBTN_B;	// red button
-			if (i & 4) buttons |= 1<<GBTN_START;    // pen up/down
-		} else {
-			if (i & 1) buttons |= 1<<GBTN_B;	// as Sega Mouse
-			if (i & 2) buttons |= 1<<GBTN_START;
-			if (i & 4) buttons |= 1<<GBTN_C;
-		}
-
-		if (currentConfig.input_dev0 == PICO_INPUT_MOUSE)
-			pl_actions[0] |= buttons;
-		if (currentConfig.input_dev1 == PICO_INPUT_MOUSE)
-			pl_actions[1] |= buttons;
+		// for XE-1AP, right stick (throttle)
+		in_update_pointer(0, 9, &i);
+		if (currentConfig.mouse_wheel)
+			i *= currentConfig.mouse_wheel*4;
+		PicoIn.mouse[3] += i;
+		PicoIn.mouse[3] = PicoIn.mouse[3] < -0x7f ? -0x7f :
+				PicoIn.mouse[3] > 0x7f ? 0x7f : PicoIn.mouse[3];
 	}
 
 	if (kbd_mode) {
@@ -1431,15 +1432,17 @@ void emu_update_input(void)
 		// since fast-forward activates even with parameter set_on = 0.
 		events &= PEV_SWITCH_KBD;
 	} else {
-		PicoIn.pad[0] = pl_actions[0] & 0xfff;
-		PicoIn.pad[1] = pl_actions[1] & 0xfff;
-		PicoIn.pad[2] = pl_actions[2] & 0xfff;
-		PicoIn.pad[3] = pl_actions[3] & 0xfff;
+		PicoIn.pad[0] = pl_actions[0] & 0x0fff;
+		PicoIn.pad[1] = pl_actions[1] & 0x0fff;
+		PicoIn.pad[2] = pl_actions[2] & 0x0fff;
+		PicoIn.pad[3] = pl_actions[3] & 0x0fff;
 
-		if (pl_actions[0] & 0x7000)
+		if ((pl_actions[0] & 0x7000) && currentConfig.input_dev[0] != PICO_INPUT_XE_1AP)
 			do_turbo(&PicoIn.pad[0], pl_actions[0]);
-		if (pl_actions[1] & 0x7000)
+		else	PicoIn.pad[0] = pl_actions[0] & 0xffff;
+		if ((pl_actions[1] & 0x7000) && currentConfig.input_dev[1] != PICO_INPUT_XE_1AP)
 			do_turbo(&PicoIn.pad[1], pl_actions[1]);
+		else	PicoIn.pad[1] = pl_actions[1] & 0xffff;
 		if (pl_actions[2] & 0x7000)
 			do_turbo(&PicoIn.pad[2], pl_actions[2]);
 		if (pl_actions[3] & 0x7000)
@@ -1619,8 +1622,10 @@ void emu_sound_wait(void)
 
 static void emu_loop_prep(void)
 {
+	static int pointer[] = { PICO_INPUT_XE_1AP, PICO_INPUT_MOUSE, PICO_INPUT_LIGHT_GUN, PICO_INPUT_JUSTIFIER };
 	static int pal_old = -1;
 	static int filter_old = -1;
+	int i;
 
 	if (currentConfig.CPUclock != plat_target_cpu_clock_get())
 		plat_target_cpu_clock_set(currentConfig.CPUclock);
@@ -1646,12 +1651,14 @@ static void emu_loop_prep(void)
 	if (((PicoIn.AHW & PAHW_PICO) || (PicoIn.AHW & PAHW_SC)) && currentConfig.keyboard)
 		PicoIn.opt |= POPT_EN_KBD;
 
-	PicoIn.opt &= ~POPT_EN_MOUSE;
-	if (!(PicoIn.AHW & PAHW_8BIT) && (currentConfig.input_dev0 == PICO_INPUT_MOUSE ||
-					currentConfig.input_dev1 == PICO_INPUT_MOUSE)) {
-		PicoIn.opt |= POPT_EN_MOUSE;
-		plat_grab_cursor(grab_mode);
-	}
+	currentConfig.EmuOpt &= ~EOPT_MOUSE;
+	for (i = 0; i < ARRAY_SIZE(pointer); i++)
+		if ((currentConfig.input_dev[0] == pointer[i] ||
+					currentConfig.input_dev[1] == pointer[i])) {
+			currentConfig.EmuOpt |= EOPT_MOUSE;
+			plat_grab_cursor(grab_mode);
+			break;
+		}
 
 	pemu_loop_prep();
 }
@@ -1828,7 +1835,7 @@ void emu_loop(void)
 			}
 			if (diff > target_frametime + vsync_delay) {
 				// still too fast
-				plat_wait_till_us(timestamp + (diff - target_frametime));
+				plat_wait_till_us(timestamp + (diff - target_frametime - vsync_delay));
 			}
 		}
 

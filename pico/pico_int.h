@@ -179,8 +179,22 @@ extern struct DrZ80 drZ80;
 #elif defined(_USE_CZ80)
 #include <cpu/cz80/cz80.h>
 
-#define z80_run(cycles)    Cz80_Exec(&CZ80, cycles)
-#define z80_run_nr(cycles) Cz80_Exec(&CZ80, cycles)
+// cz80 stops at ei and charges the whole slice, so run the owed cycles here
+// to keep the caller's cycle count honest like drz80 does
+static inline int z80_run_cz80(int cycles)
+{
+  int done = Cz80_Exec(&CZ80, cycles), over;
+
+  while (CZ80.ExtraCycles < 0) {
+    over = Cz80_Exec(&CZ80, 0);
+    if (over > 0)
+      done += over;
+  }
+  return done;
+}
+
+#define z80_run(cycles)    z80_run_cz80(cycles)
+#define z80_run_nr(cycles) z80_run_cz80(cycles)
 #define z80_int()          Cz80_Set_IRQ(&CZ80, 0, HOLD_LINE)
 #define z80_int_assert(a)  Cz80_Set_IRQ(&CZ80, 0, (a) ? ASSERT_LINE : CLEAR_LINE)
 #define z80_nmi()          Cz80_Set_IRQ(&CZ80, IRQ_LINE_NMI, ASSERT_LINE)
@@ -209,9 +223,11 @@ extern struct DrZ80 drZ80;
 #define z80_cyclesDone() \
   (Pico.t.z80c_aim - z80_cyclesLeft)
 
-// 68k clock = OSC/7, z80 clock = OSC/15, 68k:z80 ratio = 7/15 = 3822.9/8192
-#define cycles_68k_to_z80(x) ((x) * 3823 >> 13)
-#define cycles_z80_to_68k(x) ((x) * 8777 >> 12)
+// 68k clock = OSC/7, z80 clock = OSC/15, so 68k:z80 = 15:7.
+// 32-bit mantissa fixed point, rounded to nearest:
+// the pair is exactly invertible for the (per-frame) counts used here.
+#define cycles_68k_to_z80(x) SHR_ROUND((x) * ((7LL<<32)/15), 32)
+#define cycles_z80_to_68k(x) SHR_ROUND((x) * ((15LL<<32)/7), 32)
 
 // ----------------------- SH2 CPU -----------------------
 
@@ -302,6 +318,7 @@ extern SH2 sh2s[2];
 #define PVS_DMAFILL   (1 << 20) // DMA fill is waiting for fill data
 #define PVS_DMABG     (1 << 21) // background DMA operation is running
 #define PVS_FIFORUN   (1 << 22) // FIFO is processing
+#define PVS_HVLATCH   (1 << 23) // next hv read is latched (for lightguns)
 
 struct PicoVideo
 {
@@ -354,6 +371,7 @@ struct PicoMisc
 #define PMS_HW_FM	0x8   // FM sound
 #define PMS_HW_TMS	0x10  // assume TMS9918
 #define PMS_HW_3D	0x20  // 3D glasses
+#define PMS_HW_LG	0x40  // light phaser
 #define PMS_HW_FMUSED	0x80  // FM sound accessed
 
 #define PMS_MAP_AUTO	0
@@ -377,11 +395,14 @@ struct PicoMS
   unsigned char mapper;
   unsigned char fm_ctl;
   unsigned char vdp_buffer;
-  unsigned char vdp_hlatch;
+  unsigned char vdp_hlatch; // h pos for phaser
   unsigned char io_gg[0x08];
   unsigned char mapcnt;
   unsigned char io_sg;
-  unsigned char pad[0x40];
+  unsigned char vdp_scrlatch; // h scroll latch
+  unsigned char vdp_spzlatch; // sprite zoom latch
+  unsigned char vdp_statlatch; // status
+  unsigned char pad[0x3d];
 };
 
 // emu state and data for the asm code
@@ -465,6 +486,7 @@ struct PicoTiming
   int timer_a_next_oflow, timer_a_step; // in z80 cycles
   int timer_b_next_oflow, timer_b_step;
   int ym2612_busy;
+  int ym2612_decay;
 
   int vcnt_wrap, vcnt_adj;
 };
@@ -504,7 +526,10 @@ struct Pico
 };
 
 // MCD
-#define PCM_MIXBUF_LEN ((12500000 / 384) / 50 + 1)
+// PCM steps in one PAL frame: 313 lines * 488.5 m68k cycles, scaled to S68k
+// cycles and 384-cycle steps => 654.86, i.e. 655 steps, plus one for the
+// sub-step remainder carried into the next call => 656.
+#define PCM_MIXBUF_LEN ((int)(12500000ull * 313 * 489 / (OSC_PAL / 7) / 384) + 1)
 
 struct mcd_pcm
 {
@@ -654,9 +679,7 @@ struct Pico32x
   unsigned int pad[4];
   unsigned int dmac0_fifo_ptr;
   unsigned short vdp_fbcr_fake;
-  unsigned short pad2;
-  unsigned char comm_dirty;
-  unsigned char pad3;            // was comm_dirty_sh2
+  unsigned short wdt_cycle[2];   // wdt clocking (was comm_dirty)
   unsigned char pwm_irq_cnt;
   unsigned char pad1;
   unsigned short pwm_p[2];       // pwm pos in fifo
@@ -710,6 +733,7 @@ extern carthw_state_chunk *carthw_chunks;
 
 // cart.c
 extern int rom_strcmp(void *rom, int size, int offset, const char *s1);
+extern void *PicoCartAlloc(int filesize, int is_sms);
 extern int PicoCartResize(int newsize);
 extern void Byteswap(void *dst, const void *src, int len);
 extern void (*PicoCartMemSetup)(void);
@@ -757,10 +781,17 @@ u32 PicoRead8_io(u32 a);
 u32 PicoRead16_io(u32 a);
 void PicoWrite8_io(u32 a, u32 d);
 void PicoWrite16_io(u32 a, u32 d);
+void PicoPortUpdate(void);
+void PicoPortTrigger(void);
 u32 PicoReadPad(int i, u32 mask);
 void io_ports_reset(void);
 int io_ports_pack(void *buf, size_t size);
 void io_ports_unpack(const void *buf, size_t size);
+extern int port_type[3];
+extern int port_lightgun;
+
+#define PicoPortTick() if (port_lightgun && \
+            Pico.m.scanline == PicoIn.mouseInt[1]+PicoIn.guny) PicoPortTrigger()
 
 // pico/memory.c
 PICO_INTERNAL void PicoMemSetupPico(void);
@@ -818,6 +849,7 @@ extern void (*PicoLineHook)(void);
 PICO_INTERNAL int  CheckDMA(int cycles);
 PICO_INTERNAL void PicoDetectRegion(void);
 PICO_INTERNAL void PicoSyncZ80(unsigned int m68k_cycles_done);
+PICO_INTERNAL void PicoSyncVideo(int to, int off, int on);
 
 // cd/mcd.c
 #define PCDS_IEN1     (1<<1)
@@ -905,10 +937,12 @@ void SekInterruptClearS68k(int irq);
 extern short cdda_out_buffer[2*1152];
 
 void cdda_start_play(int lba_base, int lba_offset, int lb_len);
+void cdda_stop_play(void);
 
 #define YM2612_NATIVE_RATE() (((Pico.m.pal?OSC_PAL:OSC_NTSC)/7 + 3*24) / (6*24))
 
 void ym2612_sync_timers(int z80_cycles, int mode_old, int mode_new);
+void ym2612_pack_timer_vals(int *tat, int *tbt, int *busy);
 int  ym2612_pack_timers(void *buf_, size_t size);
 void ym2612_unpack_timers(const void *buf_, size_t size);
 void ym2612_pack_state_old(void);
@@ -926,6 +960,8 @@ void ym2612_unpack_state_old(void);
 #define timers_cycle(ticks) \
   if (Pico.t.ym2612_busy > 0) \
     Pico.t.ym2612_busy -= ticks << 8; \
+  if (Pico.t.ym2612_decay > 0) \
+    Pico.t.ym2612_decay -= ticks << 8; \
   if (Pico.t.timer_a_next_oflow < TIMER_NO_OFLOW) \
     Pico.t.timer_a_next_oflow -= ticks << 8; \
   if (Pico.t.timer_b_next_oflow < TIMER_NO_OFLOW) \
@@ -933,7 +969,7 @@ void ym2612_unpack_state_old(void);
   ym2612_sync_timers(0, ym2612.OPN.ST.mode, ym2612.OPN.ST.mode);
 
 #define timers_reset() \
-  Pico.t.ym2612_busy = 0; \
+  Pico.t.ym2612_busy = Pico.t.ym2612_decay = ym2612.OPN.ST.status_latch = 0; \
   Pico.t.timer_a_next_oflow = Pico.t.timer_b_next_oflow = TIMER_NO_OFLOW; \
   Pico.t.timer_a_step = TIMER_A_TICK_ZCYCLES * 1024; \
   Pico.t.timer_b_step = TIMER_B_TICK_ZCYCLES * 256; \
@@ -978,6 +1014,7 @@ void PicoVideoFIFOMode(int active, int h40);
 int PicoVideoFIFOWrite(int count, int byte_p, unsigned sr_mask, unsigned sr_flags);
 void PicoVideoInit(void);
 void PicoVideoReset(void);
+void PicoVideoTriggerTH(int x, int y);
 void PicoVideoSync(int skip);
 int PicoVideoSave(void *buf);
 void PicoVideoLoad(void *buf, int len);
@@ -1013,6 +1050,7 @@ PICO_INTERNAL void PsndDoDAC(int cycle_to);
 PICO_INTERNAL void PsndDoPSG(int cyc_to);
 PICO_INTERNAL void PsndDoYM2413(int cyc_to);
 PICO_INTERNAL void PsndDoFM(int cyc_to);
+PICO_INTERNAL void PsndDoSMSFM(int cyc_to);
 PICO_INTERNAL void PsndDoPCM(int cyc_to);
 PICO_INTERNAL void PsndClear(void);
 PICO_INTERNAL void PsndGetSamples(int y);
@@ -1024,6 +1062,7 @@ void PicoPowerMS(void);
 void PicoResetMS(void);
 void PicoMemSetupMS(void);
 void PicoStateLoadedMS(void);
+void PicoPrepareMS(void);
 void PicoFrameMS(void);
 void PicoFrameDrawOnlyMS(void);
 int PicoPlayTape(const char *fname);
@@ -1048,6 +1087,8 @@ enum p32x_event {
   P32X_EVENT_PWM,
   P32X_EVENT_FILLEND,
   P32X_EVENT_HINT,
+  P32X_EVENT_MTIMER,
+  P32X_EVENT_STIMER,
   P32X_EVENT_COUNT,
 };
 extern unsigned int p32x_event_times[P32X_EVENT_COUNT];
@@ -1087,6 +1128,7 @@ void Pico32xSwapDRAM(int b);
 void Pico32xMemStateLoaded(void);
 void p32x_update_banks(void);
 void p32x_m68k_poll_event(u32 a, u32 flags);
+void p32x_clear_poll_state(void);
 u32 REGPARM(3) p32x_sh2_poll_memory8(u32 a, u32 d, SH2 *sh2);
 u32 REGPARM(3) p32x_sh2_poll_memory16(u32 a, u32 d, SH2 *sh2);
 u32 REGPARM(3) p32x_sh2_poll_memory32(u32 a, u32 d, SH2 *sh2);
@@ -1110,6 +1152,9 @@ enum {
   PDM32X_BOTH,
 };
 extern int Pico32xDrawMode;
+extern void *DrawLineDestBase32x;
+extern int DrawLineDestIncrement32x;
+extern void *DrawLineDest32x;
 
 // 32x/pwm.c
 unsigned int p32x_pwm_read16(u32 a, SH2 *sh2, unsigned int m68k_cycles);
@@ -1125,9 +1170,11 @@ void p32x_pwm_state_loaded(void);
 // 32x/sh2soc.c
 void p32x_dreq0_trigger(void);
 void p32x_dreq1_trigger(void);
-void p32x_timers_recalc(void);
-void p32x_timer_do(SH2 *sh2, unsigned int m68k_slice);
+void p32x_timer_recalc(SH2 *sh2);
+void p32x_timer_do(SH2 *sh2, unsigned int now);
+void p32x_timer_irq(SH2 *sh2, unsigned int now);
 void sh2_peripheral_reset(SH2 *sh2);
+void sh2_peripheral_state_loaded(void);
 u32 REGPARM(2) sh2_peripheral_read8(u32 a, SH2 *sh2);
 u32 REGPARM(2) sh2_peripheral_read16(u32 a, SH2 *sh2);
 u32 REGPARM(2) sh2_peripheral_read32(u32 a, SH2 *sh2);
@@ -1189,6 +1236,7 @@ static __inline int isspace_(int c)
 #define EL_PWM     0x00100000 /* 32X PWM stuff (LOTS of output) */
 #define EL_32XP    0x00200000 /* 32X peripherals */
 #define EL_CD      0x00400000 /* MCD */
+#define EL_VGM     0x00800000
 
 #define EL_STATUS  0x40000000 /* status messages */
 #define EL_ANOMALY 0x80000000 /* some unexpected conditions (during emulation) */

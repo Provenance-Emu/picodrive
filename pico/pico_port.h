@@ -41,9 +41,9 @@
 // There's no standard way to determine endianess at compile time. Try using
 // some well known non-standard macros for detection.
 #if defined __BYTE_ORDER__
-#define	CPU_IS_LE	__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+#define	CPU_IS_LE	(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
 #elif defined __BYTE_ORDER
-#define	CPU_IS_LE	__BYTE_ORDER == __LITTLE_ENDIAN
+#define	CPU_IS_LE	(__BYTE_ORDER == __LITTLE_ENDIAN)
 #elif defined __BIG_ENDIAN__ || defined _M_PPC // Windows on PPC was big endian
 #define	CPU_IS_LE	0
 #elif defined __LITTLE_ENDIAN__ || defined _WIN32 // all other Windows is LE
@@ -79,5 +79,20 @@
 #define CPU_LE4(v)	(((u32)(v)>>24)|(((v)>>8)&0x00ff00)| \
 			(((v)<<8)&0xff0000)|(u32)((v)<<24))
 #endif
+
+#define ONEQ(m)        (1LL<<(m))
+#define HALFQ(m)       (1LL<<((m)-1))
+
+#define INVQ(n,m)      (long long)((1LL<<(m))/(n)+1) // to replace div by mult with inverse
+#define MULQ(n,d,m)    ((n)*(d) >> (m))
+#define DIVQ(n,d,m)    ((n)*INVQ(d,m) >> (m))
+
+#define INVQ32(n)      INVQ(n,32)
+#define MULQ32(n,d)    MULQ(n,d,32)
+#define DIVQ32(n,d)    DIVQ(n,d,32)
+
+/* round to nearest: add half the divisor before truncating */
+#define DIV_ROUND(n,d) (((n) + (d)/2) / (d))        /* n >= 0, d > 0 */
+#define SHR_ROUND(n,s) (((n) + HALFQ(s)) >> (s))    /* arithmetic shift */
 
 #endif // PICO_PORT_INCLUDED

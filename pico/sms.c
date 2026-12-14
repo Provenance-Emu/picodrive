@@ -23,9 +23,6 @@
 extern void YM2413_regWrite(unsigned reg);
 extern void YM2413_dataWrite(unsigned data);
 
-extern unsigned sprites_status; // TODO put in some hdr file!
-extern int sprites_zoom, xscroll;
-
 static unsigned char vdp_data_read(void)
 {
   struct PicoVideo *pv = &Pico.video;
@@ -111,18 +108,18 @@ static NOINLINE void vdp_reg_write(struct PicoVideo *pv, u8 a, u8 d)
     elprintf(EL_INTS, "hint %d", l);
     z80_int_assert(l);
     if (z80_cyclesDone() - Pico.t.z80c_line_start < 228 - (int)(10*1.5)+2)
-      sprites_zoom = (pv->reg[1] & 0x3) | (pv->reg[0] & 0x8);
+      Pico.ms.vdp_spzlatch = (pv->reg[1] & 0x3) | (pv->reg[0] & 0x8);
     break;
   case 1: // mode control 2
     l = pv->pending_ints & (d >> 5) & 1;
     elprintf(EL_INTS, "vint %d", l);
     z80_int_assert(l);
     if (z80_cyclesDone() - Pico.t.z80c_line_start < 228 - (int)(10*1.5)+2)
-      sprites_zoom = (pv->reg[1] & 0x3) | (pv->reg[0] & 0x8);
+      Pico.ms.vdp_spzlatch = (pv->reg[1] & 0x3) | (pv->reg[0] & 0x8);
     break;
   case 8: // horizontal scroll
     if (z80_cyclesDone() - Pico.t.z80c_line_start < 228 - (int)(2*1.5)+2)
-      xscroll = d;
+      Pico.ms.vdp_scrlatch = d;
     break;
   }
 }
@@ -155,8 +152,8 @@ static u8 vdp_hcounter(int cycles)
 {
   // 171 slots per scanline of 228 clocks, counted 0xf4-0x93, 0xe9-0xf3
   // this matches h counter tables in SMSVDPTest:
-  //  hc =   (cycles+2) *   171    /228      -1 + 0xf4;
-  int hc = (((cycles+2) * ((171<<8)/228))>>8)-1 + 0xf4; // Q8 to avoid dividing
+  //  hc =        (cycles+2) * 171 /228  -1 + 0xf4;
+  int hc = DIVQ32((cycles+2) * 171, 228) -1 + 0xf4;
   if (hc > 0x193) hc += 0xe9-0x93-1;
   return hc;
 }
@@ -390,7 +387,7 @@ static void tape_write(int cycle, int data)
       if (pt->poll_cycles >= pt->cycles_sample*17/16) pt->bitsample = ' ';
 
       if (pt->poll_cycles < OSC_NTSC/15*2) {
-        samples = ((u64)pt->poll_cycles * pt->cycles_mult + 0x80000000LL) >> 32;
+        samples = SHR_ROUND((u64)pt->poll_cycles * pt->cycles_mult, 32);
         while (samples-- > 0 && !ferror(pt->ftape))
           fwrite(&pt->bitsample, 1, sizeof(u8), pt->ftape);
       }
@@ -503,6 +500,20 @@ static unsigned char z80_sms_in(unsigned short a)
             d = (d & ~0x08) | ((Pico.ms.io_ctl >> 3) & 0x08);
           if (Pico.ms.io_ctl & 0x08) d |= 0x80; // TH as input is unconnected
           if (Pico.ms.io_ctl & 0x02) d |= 0x40;
+          if (Pico.m.hardware & PMS_HW_LG) { // light phaser
+            // TODO mx/my scaling is wrong if V28/V30 mode is used?
+            int mx = DIVQ32((PicoIn.mouseInt[0]+PicoIn.gunx) * 256, 320);
+            int my = DIVQ32((PicoIn.mouseInt[1]+PicoIn.guny) * 192, 224);
+            int x = vdp_hcounter(z80_cyclesDone() - Pico.t.z80c_line_start);
+            int dx = 2*x - mx;
+            int dy = Pico.m.scanline - my;
+            int th = 0xc0; // TODO set bits according to port usage
+            d |= th; // TH input, high if no light detected
+            if (dy > -4 && dy < 4 && dx > -40 && dx < 40) {
+              d &= ~th; // TH falling -> save hcounter
+              Pico.ms.vdp_hlatch = (mx >> 1) + 24;
+            }
+          }
         } else {
           int i; // read kbd 4 bits
           kbd_update();
@@ -1223,6 +1234,13 @@ void PicoStateLoadedMS(void)
   memcpy(Pico.ms.carthw, carthw, 16);
 }
 
+void PicoPrepareMS(void)
+{
+  Pico.m.hardware &= ~PMS_HW_LG;
+  if (port_type[0] == PICO_INPUT_LIGHT_GUN || port_type[1] == PICO_INPUT_LIGHT_GUN)
+    Pico.m.hardware |= PMS_HW_LG;
+}
+
 void PicoFrameMS(void)
 {
   struct PicoVideo *pv = &Pico.video;
@@ -1236,6 +1254,7 @@ void PicoFrameMS(void)
   int y;
 
   PsndStartFrame();
+  PicoPortUpdate();
 
   // for SMS the pause button generates an NMI, for GG ths is not the case
   nmi = (PicoIn.pad[0] >> 7) & 1;
@@ -1273,8 +1292,8 @@ void PicoFrameMS(void)
       PicoParseSATSMS(y-1-lines);
 
     // take over status bits from previously rendered line TODO: cycle exact?
-    pv->status |= sprites_status;
-    sprites_status = 0;
+    pv->status |= Pico.ms.vdp_statlatch;
+    Pico.ms.vdp_statlatch = 0;
 
     // Interrupt handling. Simulate interrupt flagged and immediately reset in
     // same insn by flagging the irq, execute for 1 insn, then checking if the
@@ -1367,7 +1386,7 @@ int PicoPlayTape(const char *fname)
   }
 
   pt->cycles_sample = (Pico.m.pal ? OSC_PAL/15 : OSC_NTSC/15) / rate;
-  pt->cycles_mult = (1LL<<32) / pt->cycles_sample;
+  pt->cycles_mult = INVQ32(pt->cycles_sample);
   pt->cycle = Pico.t.z80c_aim;
   pt->phase = Pico.t.z80c_aim;
   pt->pause = 0;
@@ -1410,7 +1429,7 @@ int PicoRecordTape(const char *fname)
   }
 
   pt->cycles_sample = (Pico.m.pal ? OSC_PAL/15 : OSC_NTSC/15) / rate;
-  pt->cycles_mult = (1LL<<32) / pt->cycles_sample;
+  pt->cycles_mult = INVQ32(pt->cycles_sample);
   pt->cycle = Pico.t.z80c_aim;
   pt->phase = Pico.t.z80c_aim;
   pt->pause = 0;
