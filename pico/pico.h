@@ -24,6 +24,10 @@ extern void lprintf(const char *fmt, ...);
 extern int  mp3_get_bitrate(void *f, int size);
 extern void mp3_start_play(void *f, int pos);
 extern void mp3_update(s32 *buffer, int length, int stereo);
+extern int ogg_get_length(void *f_);
+extern void ogg_start_play(void *f_, int sample_offset);
+extern void ogg_stop_play(void);
+extern void ogg_update(s32 *buffer, int length, int stereo);
 
 // this function should write-back d-cache and invalidate i-cache
 // on a mem region [start_addr, end_addr)
@@ -39,6 +43,11 @@ extern void  plat_munmap(void *ptr, size_t size);
 // memory for the dynarec; plat_mem_get_for_drc() can just return NULL
 extern void *plat_mem_get_for_drc(size_t size);
 extern int   plat_mem_set_exec(void *ptr, size_t size);
+
+// the same for hosts that enforce W^X, where the dynarec buffer has to be
+// switched between writable (code emission) and executable (running it)
+extern int   plat_drc_jit_set_exec(void *ptr, size_t size);
+extern void  plat_drc_jit_protect(int writable);
 
 // this one should handle display mode changes
 extern void emu_video_mode_change(int start_line, int line_count, int start_col, int col_count);
@@ -75,10 +84,10 @@ extern void *p32x_bios_g, *p32x_bios_m, *p32x_bios_s;
 #define POPT_EN_PWM         (1<<21)
 #define POPT_PWM_IRQ_OPT    (1<<22)
 #define POPT_DIS_FM_SSGEG   (1<<23)
-#define POPT_EN_FM_DAC      (1<<24) //x00 0000
+#define POPT_FM_YM2612      (1<<24) //x00 0000
 #define POPT_EN_FM_FILTER   (1<<25)
 #define POPT_EN_KBD         (1<<26)
-#define POPT_EN_MOUSE       (1<<27)
+#define POPT_H32_LAYER_32X  (1<<27)
 
 #define PAHW_MCD    (1<<0)
 #define PAHW_32X    (1<<1)
@@ -90,6 +99,7 @@ extern void *p32x_bios_g, *p32x_bios_m, *p32x_bios_s;
 #define PAHW_SG     (1<<6)
 #define PAHW_SC     (1<<7)
 #define PAHW_8BIT   (PAHW_SMS|PAHW_GG|PAHW_SG|PAHW_SC)
+#define PAHW_VGM    (1<<8)
 
 #define PHWS_AUTO   0
 #define PHWS_GG     1
@@ -114,8 +124,11 @@ typedef struct PicoInterface
 	unsigned short AHW;            // active addon hardware: PAHW_* bitfield
 
 	unsigned short kbd;            // SC-3000 or Pico Keyboard
-	int mouse[4];                  // x,y mouse coordinates
-	int mouseInt[4];               // internal copy
+	short mouse[4];                // x,y mouse coordinates
+	short mouseInt[4];             // internal copy
+	short gunx, guny;              // light gun offsets
+	short stkCenter;               // stick centering axes (1=x, 2=y)
+	short stkTime, stkRate;        // stick centering timeout, rate
 
 	unsigned short quirks;         // game-specific quirks: PQUIRK_*
 	unsigned short overclockM68k;  // overclock the emulated 68k, in %
@@ -315,6 +328,7 @@ enum media_type_e {
   PM_MARK3,
   PM_PICO,
   PM_CD,
+  PM_VGM,
 };
 
 enum cd_track_type
@@ -329,6 +343,7 @@ enum cd_track_type
   CT_CHD = CT_AUDIO | 2,
   CT_MP3 = CT_AUDIO | 3,
   CT_WAV = CT_AUDIO | 4,
+  CT_OGG = CT_AUDIO | 5,
 };
 
 typedef struct
@@ -363,9 +378,13 @@ enum input_device {
   PICO_INPUT_NOTHING,
   PICO_INPUT_PAD_3BTN,
   PICO_INPUT_PAD_6BTN,
+  PICO_INPUT_XE_1AP,
   PICO_INPUT_MOUSE,
+  PICO_INPUT_LIGHT_GUN,
+  PICO_INPUT_JUSTIFIER,
   PICO_INPUT_PAD_TEAM,
   PICO_INPUT_PAD_4WAY,
+  PICO_INPUT_COUNT
 };
 void PicoSetInputDevice(int port, enum input_device device);
 

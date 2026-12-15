@@ -44,7 +44,7 @@ endif
 
 ifeq "$(ASAN)" "1"
 	CFLAGS += -fsanitize=address -fsanitize=leak -fsanitize=bounds -fno-omit-frame-pointer -fno-common -O1 -g
-	LDLIBS += -fsanitize=address -fsanitize=leak -fsanitize=bounds -static-libasan
+	LDFLAGS += -fsanitize=address -fsanitize=leak -fsanitize=bounds -static-libasan
 else
 ifeq "$(DEBUG)" "0"
 	CFLAGS += -O3 -DNDEBUG
@@ -173,29 +173,19 @@ use_inputmap ?= 1
 PLATFORM := generic
 endif
 ifeq ("$(PLATFORM)",$(filter "$(PLATFORM)","rpi1" "rpi2"))
-CFLAGS += -DHAVE_GLES -DRASPBERRY
-CFLAGS += -I/opt/vc/include/ -I/opt/vc/include/interface/vcos/pthreads/ -I/opt/vc/include/interface/vmcs_host/linux/
-LDFLAGS += -ldl -lbcm_host -L/opt/vc/lib
-# Stupid renaming occured in latest raspbian...
-ifneq (,$(wildcard /opt/vc/lib/libbrcmGLESv2.so))
-LDFLAGS += -lbrcmEGL -lbrcmGLESv2
-else
-LDFLAGS += -lEGL -lGLESv2 # on raspi GLESv1_CM is included in GLESv2
-endif
-OBJS += platform/linux/emu.o platform/linux/blit.o # FIXME
+CFLAGS += -DHAVE_GLES -DEGL_NO_X11 -DSDL_BUFFER_3X -DSDL_REDRAW_EVT
+OBJS += platform/linux/plat.o platform/linux/emu.o platform/linux/blit.o # FIXME
 OBJS += platform/common/plat_sdl.o platform/common/inputmap_kbd.o
 OBJS += platform/libpicofe/plat_sdl.o platform/libpicofe/in_sdl.o
 OBJS += platform/libpicofe/linux/plat.o
 USE_FRONTEND = 1
 endif
 ifeq "$(PLATFORM)" "generic"
-#ifeq (y,$(shell echo "\#include <GLES/gl.h>" | $(CC) -E -xc - >/dev/null 2>&1 && echo y))
 ifeq "$(HAVE_GLES)" "1"
-CFLAGS += -DHAVE_GLES
-LDFLAGS += -lEGL -lGLESv1_CM
+CFLAGS += -DHAVE_GLES -DEGL_NO_X11
 endif
 CFLAGS += -DSDL_OVERLAY_2X -DSDL_BUFFER_3X -DSDL_REDRAW_EVT
-OBJS += platform/linux/emu.o platform/linux/blit.o # FIXME
+OBJS += platform/linux/plat.o platform/linux/emu.o platform/linux/blit.o # FIXME
 ifeq "$(use_inputmap)" "1"
 OBJS += platform/common/plat_sdl.o platform/opendingux/inputmap.o
 else
@@ -261,7 +251,7 @@ endif
 ifeq "$(PLATFORM)" "win32"
 CFLAGS += -DSDL_OVERLAY_2X -DSDL_BUFFER_3X -DSDL_REDRAW_EVT
 OBJS += platform/win32/plat.o
-OBJS += platform/linux/emu.o platform/linux/blit.o # FIXME
+OBJS += platform/linux/plat.o platform/linux/emu.o platform/linux/blit.o # FIXME
 OBJS += platform/common/plat_sdl.o platform/common/inputmap_kbd.o
 OBJS += platform/libpicofe/plat_sdl.o platform/libpicofe/in_sdl.o
 USE_FRONTEND = 1
@@ -304,7 +294,7 @@ OBJS += platform/common/main.o platform/common/emu.o platform/common/upscale.o \
 OBJS += platform/libpicofe/input.o platform/libpicofe/readpng.o \
 	platform/libpicofe/fonts.o
 ifneq (,$(filter %HAVE_GLES, $(CFLAGS)))
-OBJS += platform/libpicofe/gl.o platform/libpicofe/gl_platform.o
+OBJS += platform/libpicofe/gl.o platform/libpicofe/gl_platform.o platform/libpicofe/gl_loader.o
 endif
 
 # libpicofe - sound
@@ -338,6 +328,21 @@ else
 #OBJS += platform/common/mp3_minimp3.o
 OBJS += platform/common/mp3_drmp3.o
 endif
+endif
+
+OBJS += platform/common/ogg.o
+ifeq "$(PLATFORM_TREMOR)" "1"
+TREMOR = platform/common/tremor
+TREMOR_OBJS += $(TREMOR)/block.o $(TREMOR)/codebook.o $(TREMOR)/floor0.o $(TREMOR)/floor1.o
+TREMOR_OBJS += $(TREMOR)/info.o $(TREMOR)/mapping0.o $(TREMOR)/mdct.o $(TREMOR)/registry.o
+TREMOR_OBJS += $(TREMOR)/res012.o $(TREMOR)/sharedbook.o $(TREMOR)/synthesis.o $(TREMOR)/window.o
+TREMOR_OBJS += $(TREMOR)/vorbisfile.o $(TREMOR)/framing.o $(TREMOR)/bitwise.o
+$(TREMOR_OBJS) platform/common/ogg.o: CFLAGS += -I$(TREMOR) -DUSE_TREMOR
+# API conflict between libvorbis and libvorbisidec (aka tremor) when compiling for retroarch
+$(TREMOR_OBJS): CFLAGS += $(call chkCCflag, -fvisibility=hidden)
+OBJS += $(TREMOR_OBJS)
+else
+LDLIBS += -lvorbisfile -lvorbis -logg
 endif
 
 ifeq (1,$(use_libchdr))
@@ -378,9 +383,10 @@ endif
 
 ifeq "$(PLATFORM_ZLIB)" "1"
 # zlib
-OBJS += zlib/gzio.o zlib/inffast.o zlib/inflate.o zlib/inftrees.o zlib/trees.o \
+ZLIB_OBJS = zlib/gzio.o zlib/inffast.o zlib/inflate.o zlib/inftrees.o zlib/trees.o \
 	zlib/deflate.o zlib/crc32.o zlib/adler32.o zlib/zutil.o zlib/compress.o zlib/uncompr.o
 CFLAGS += -Izlib
+OBJS += $(ZLIB_OBJS)
 endif
 # unzip
 OBJS += unzip/unzip.o
