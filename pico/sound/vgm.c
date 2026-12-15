@@ -403,7 +403,10 @@ void vgm_frame(void)
           fdata++;
           type = *fdata++;
           length = get32(&fdata);
-          if (vgm->data_pos + 7u + length > vgm->data_size) {
+          // compare against the bytes left rather than adding the
+          // file-supplied length, which can wrap where size_t is 32-bit
+          if (vgm->data_size - vgm->data_pos < 7u ||
+              length > vgm->data_size - vgm->data_pos - 7u) {
             elprintf(EL_VGM | EL_ANOMALY, "vgm: %06zx: broken data block, len=%u",
                 cmd_pos, length);
             fdata = vgm->data + vgm->data_size;
